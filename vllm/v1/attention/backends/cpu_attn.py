@@ -445,6 +445,7 @@ class TorchSDPABackendImpl(AttentionImpl[TorchSDPAMetadata]):
         logits_soft_cap: float | None = None,
         attn_type: str = AttentionType.DECODER,
         kv_sharing_target_layer_name: str | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> None:
         if kv_sharing_target_layer_name is not None:
             raise NotImplementedError("KV sharing is not supported in V0.")
@@ -452,6 +453,12 @@ class TorchSDPABackendImpl(AttentionImpl[TorchSDPAMetadata]):
             logger.warning_once(
                 "Torch SPDA does not support logits soft cap. "
                 "Outputs may be slightly off."
+            )
+        if sinks is not None:
+            logger.warning_once(
+                "Torch SDPA backend does not support attention sinks. "
+                "Sinks parameter will be ignored. This may affect model accuracy "
+                "for long sequences or streaming scenarios."
             )
         self.paged_attn_impl = _get_paged_attn_impl()
         self.num_heads = num_heads
@@ -599,24 +606,31 @@ class TorchSDPABackendImpl(AttentionImpl[TorchSDPAMetadata]):
                 )
             else:
                 # prefix-enabled attention
-                assert not self.need_mask
-                import intel_extension_for_pytorch.llm.modules as ipex_modules
+                # NOTE: IPEX flash attention doesn't support sliding window masks
+                # Fall back to regular SDPA when masks are needed
+                if self.need_mask:
+                    assert attn_metadata.seq_lens is not None
+                    self._run_sdpa_forward(
+                        output, query, key, value, prefill_meta, attn_type=attn_type
+                    )
+                else:
+                    import intel_extension_for_pytorch.llm.modules as ipex_modules
 
-                output = torch.empty_like(query)
-                ipex_modules.PagedAttention.flash_attn_varlen_func(
-                    output[prefill_meta.num_decode_tokens :, :, :],
-                    query[prefill_meta.num_decode_tokens :, :, :],
-                    key_cache,
-                    value_cache,
-                    prefill_meta.prefill_query_start_loc,
-                    prefill_meta.prefill_seq_start_loc,
-                    prefill_meta.max_query_len,
-                    prefill_meta.prefill_max_seq_len,
-                    self.scale,
-                    True,
-                    prefill_meta.prefill_block_tables,
-                    self.alibi_slopes,
-                )
+                    output = torch.empty_like(query)
+                    ipex_modules.PagedAttention.flash_attn_varlen_func(
+                        output[prefill_meta.num_decode_tokens :, :, :],
+                        query[prefill_meta.num_decode_tokens :, :, :],
+                        key_cache,
+                        value_cache,
+                        prefill_meta.prefill_query_start_loc,
+                        prefill_meta.prefill_seq_start_loc,
+                        prefill_meta.max_query_len,
+                        prefill_meta.prefill_max_seq_len,
+                        self.scale,
+                        True,
+                        prefill_meta.prefill_block_tables,
+                        self.alibi_slopes,
+                    )
         if decode_meta := attn_metadata.decode_metadata:
             assert attn_type != AttentionType.ENCODER_ONLY, (
                 "Encoder-only models should not have decode metadata."
